@@ -151,7 +151,8 @@ bool Prefill::Run::finish() {
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     if (!grouped || grouped_last) ++owner.stats_.chunks;
-    steps = core::loop_steps(g, ss.loop, c_lb, c_le);   // the visit schedule: the layers once, then the core per pass
+    // the visit schedule: the layers once, then the core per pass (the adaptive gate is decode-only)
+    steps = core::loop_steps(g, ss.loop, c_lb, c_le, false);
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;

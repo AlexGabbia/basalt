@@ -426,19 +426,6 @@ bool Prefill::Run::Chunk::layer(size_t step) {
         m.comb = HcCombine{};
         if (half == 1) adapt_streams(l);
         if (half == 1 && cur->save_mprev && !loop_keep(m.R_mprev)) return false;
-        if (half == 1 && cur->gate_save_p0) {
-            basalt::kernels::loop_gate_syndrome(m.R, m.gate_syn, (int) T, (int) N, (int) HC, m.cs);
-        }
-        if (half == 1 && cur->gate_save_p1) {
-            basalt::kernels::loop_gate_syndrome(m.R, m.gate_syn + T, (int) T, (int) N, (int) HC, m.cs);
-        }
-        if (half == 1 && cur->gate_select && ss.loop != nullptr) {
-            const basalt::model::loop::Config& lc = ss.loop->config();
-            r_widen(m.Rb, T * D, m.cs);
-            basalt::kernels::loop_gate_select(m.R, m.gate_r0, m.gate_r1, m.gate_syn, lc.tau_p1, lc.tau_p2, (int) T,
-                                              (int) D, lc.passes, m.cs);
-            r_narrow(m.Rb, T * D, m.cs);
-        }
     }
     // the block drafter's hc_mean taps: the chunk's last rows, every write of layer l in their streams
     for (size_t k = 0; k < owner.df_layers_.size() && owner.df_taps_ != nullptr && owner.df_hc_mean_; ++k)

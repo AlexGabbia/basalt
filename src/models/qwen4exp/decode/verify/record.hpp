@@ -32,6 +32,7 @@ struct Verifier::WindowRecorder {
     bool post(size_t k);
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
     bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector, the loop's R
+    bool state_snapshot(size_t k, bool capture, int which);   // --loop-cache-1x: pre/post snapshots of the core slots
     bool has_lora() const {
         for (int target = 0; target < kLoopTargets; ++target)
             if (loop_lora(v_.lp_, *cur, target)) return true;

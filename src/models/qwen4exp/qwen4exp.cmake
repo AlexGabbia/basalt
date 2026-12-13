@@ -58,6 +58,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
   src/models/qwen4exp/kernels/dflash2_tap.cu
+  src/models/qwen4exp/kernels/loop_adaptive.cu
   src/models/qwen4exp/kernels/tp_qwen4.cu
 )
 if(BASALT_BUILD_BENCH)   # the benches' phase-time instances of mid_chain and hc_fused (include/basalt/kernels/stamps.hpp)

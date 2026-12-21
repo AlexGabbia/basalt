@@ -73,6 +73,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0);
     const uint64_t offload = (uint64_t) std::max<int64_t>(0, context - (int64_t) z.slots * resident) * kv_bytes;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context - offload + (uint64_t) z.slots * (4ull << 20);
+    if (offload > 0) z.host_tail = (offload / kv_bytes + kKvPage - 1) / kKvPage * kKvPage * kv_bytes;
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
     // A streamed cache has no unbacked tail to lend: its tail is the pinned pages.
@@ -566,6 +567,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);
+    // The streamed K/V's pinned pages are taken while a prompt grows, after the RAM tier took what the load left: plan them
+    // like the tiers before this one, so the tier leaves their RAM free.
+    reads.planned_ram_bytes += sizing.host_tail;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;

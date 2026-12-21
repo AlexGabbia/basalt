@@ -160,6 +160,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = d.bytes;
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
+    p.host.pinned += sz.host_tail;   // the streamed K/V's pages (--kv-resident), taken as a prompt grows
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {

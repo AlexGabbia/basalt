@@ -67,10 +67,16 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
-    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+    // --kv-resident N: each slot keeps its first N positions' K/V rows on the card, the rest map in pinned RAM. The shared
+    // budget covers one context distributed across slots, each with its own resident prefix.
+    const int64_t resident = req.kv_resident > 0 ? std::min<int64_t>(req.kv_resident, context) : context;
+    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const uint64_t offload = (uint64_t) std::max<int64_t>(0, context - (int64_t) z.slots * resident) * kv_bytes;
+    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context - offload + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
+    // A streamed cache has no unbacked tail to lend: its tail is the pinned pages.
+    if (resident == context && context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
         !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
@@ -454,22 +460,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
-    Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
     if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
     resident_ = req.kv_resident > 0 ? std::min(req.kv_resident, want) : want;
-    // The shared budget covers one context distributed across slots, each with its own resident prefix.
-    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
-    const uint64_t offload = (uint64_t) std::max<int64_t>(0, want - (int64_t) slots_ * resident_) * kv_bytes;
-    if (resident_ < want)
+    if (resident_ < want) {
+        const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
         basalt::log::info("basalt mistral5", "KV streaming: first %lld positions on card, %.2f MiB per mapped page",
                           (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
-    sz.cells -= offload;
-    sz.pool -= offload;
-    sz.need -= offload;
-    if (resident_ < want) sz.lendable = 0;
+    }
     kv_pool_.pool.set_budget(sz.pool);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;

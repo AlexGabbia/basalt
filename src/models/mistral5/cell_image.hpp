@@ -56,7 +56,9 @@ struct CellImage {
 
     template <class Image>
     bool transfer(Image& kv, int64_t positions) const {
-        constexpr bool save = !std::is_const_v<Image>;
+        // static: MSVC passes a captured constexpr local through the nested generic lambdas below as garbage, so a restore
+        // copied the device range over the image instead of the image into it.
+        static constexpr bool save = !std::is_const_v<Image>;
         const auto device = [&](auto& buf, uint8_t* base, size_t bytes, size_t row, int64_t cs) {
             return buf.visit(0, bytes, [&](auto* p, size_t n, size_t at) {
                 return core::cells_copy(const_cast<uint8_t*>(p), base, at, n, row, cs, save);

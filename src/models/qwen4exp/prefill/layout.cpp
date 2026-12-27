@@ -2,6 +2,7 @@
 #include "state.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "layout.hpp"
+#include "basalt/kernels/adapter.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -45,9 +46,10 @@ namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
+bool g_adapted_experts = false;
 // Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
 bool fused_ring() {
-    if (!fused::enabled()) return false;
+    if (!fused::enabled() || g_adapted_experts) return false;   // (an adapted chunk's layers run MMQ: Experts::fused_nat)
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native) return true;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
@@ -131,13 +133,19 @@ bool qsa_qkv_lora(const core::ModelGeometry& g, const core::SessionState& ss) {
             if (core::loop_lora(ss.loop, st, t) != nullptr) return true;
     return false;
 }
-uint64_t gdn_set_bytes(size_t T, bool native_dense, bool gdn_lora) {
+// the norm's FP16 rows: a native out projection's input, or an adapter's
+bool norm_rows(const core::ModelGeometry& g) { return g.native_dense || g.adapter_rank > 0; }
+size_t adapter_floats(const core::ModelGeometry& g, size_t T) {
+    using basalt::kernels::adapter::scratch_floats;   // three projections of one input, or every residual stream
+    return std::max(scratch_floats(3, (int64_t) T, g.adapter_rank), scratch_floats(1, (int64_t) T * g.hc, g.adapter_rank));
+}
+uint64_t gdn_set_bytes(size_t T, bool norm_rows, bool gdn_lora) {
     Alloc a; a.count_only = true; bool ok = true;
     if (gdn_lora) a.take<float>(T * C, ok); else a.take<uint16_t>(T * C, ok);      // the LoRA route keeps its products FP32
     if (gdn_lora) a.take<float>(T * ZV, ok); else a.take<uint16_t>(T * ZV, ok);
     a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
-    if (native_dense || gdn_lora) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for an out projection
+    if (norm_rows || gdn_lora) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for an out projection
     if (gdn_lora) a.take<float>(T * ZV, ok);   // the norm's FP32 rows: the out LoRA's input
     return a.used;
 }
@@ -509,6 +517,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes(
                 (int) N, (int) std::min<size_t>(T, (size_t) basalt::kernels::kSharedMultiRows)), ok);
     }
+    if (m.g->adapter_rank > 0) m.ad_z = o.take<float>(adapter_floats(*m.g, T), ok);
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -530,7 +539,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         // sh_staging has to be in the count: the MoE half carves the shared expert's FP32 span
         // out of this region (below), and hc_set_bytes grows with it
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz, sh_staging);
-        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense, gdn_staging), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        const uint64_t others = std::max({gdn_set_bytes(T, norm_rows(*m.g), gdn_staging), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16, qsa_staging, qsa_o_staging) <= others)
@@ -573,7 +582,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
-        if (m.g->native_dense || gdn_staging) m.yn = a.take<uint16_t>(T * ZV, ok);   // FP16 rows for the LoRA route's projection
+        if (norm_rows(*m.g) || gdn_staging) m.yn = a.take<uint16_t>(T * ZV, ok);   // FP16 rows for the LoRA route's projection
         m.yf = gdn_staging ? a.take<float>(T * ZV, ok) : nullptr;
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
@@ -701,6 +710,7 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 }
 
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
+void Prefill::set_adapted_experts(bool on) { g_adapted_experts = on; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
 void Prefill::set_link_gbps(double gbps) { impl_->link_gbps = gbps > 0.0 ? gbps : 0.0; }
@@ -745,6 +755,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         if (sh_staging) o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N,
                                         (int) std::min<size_t>(T, (size_t) basalt::kernels::kSharedMultiRows)), ok);
     }
+    if (g.adapter_rank > 0) f(adapter_floats(g, T));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
@@ -759,7 +770,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     // QSA half stays the smaller term; bytes_needed has to run the same loop, otherwise a MoE half
     // grown by the shared-expert LoRA route lets carve pick a bigger batch than this count models
     const uint64_t moe_bytes = moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true), sh_staging);
-    const uint64_t others = std::max({gdn_set_bytes(T, g.native_dense, gdn_staging), moe_bytes,
+    const uint64_t others = std::max({gdn_set_bytes(T, norm_rows(g), gdn_staging), moe_bytes,
                                       hc_set_bytes(T, g.hc_bf16, moe_bytes)});
     const bool qsa_bf = qsa_bf16_layout(ss, s, cap);
     int64_t sel = 256;
@@ -843,5 +854,6 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
 }
 
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
+bool Prefill::uses_fused_fp4(int64_t rows) const { return fp4_fused_layout((size_t) rows, impl_->src != nullptr); }
 
 }  // namespace basalt::prefill

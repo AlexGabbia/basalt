@@ -63,13 +63,12 @@ struct MmqPlan {
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
 constexpr int64_t FP4_MIN_TOKENS = 1024;
-// The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
-// chunk.
-constexpr int64_t kPeerSlowRows = 2559;
-// An NVFP4 pack on a peer without FP4 tensor cores (sm_89): the peer computes its experts with MMQ's integer
-// per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
-// x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
-constexpr int64_t kPeerNoFp4Rows = 767;
+// Launch row cap for PeerShare's intermediate buffers on the peer card: capping per-launch rows bounds peer scratch
+// VRAM even when T_max spans all routed-only chunk sizes up to kStreamAllMinPeer - 1.
+constexpr int64_t kPeerLaunchRowsMax = 1024;
+// Longest chunk size for which prompt-split defers to CUDA0 + PeerShare instead of splitting layers across cards
+// (kept below kSplitMinChunk so layer-split prompt pipelining is unchanged).
+constexpr int64_t kPeerSplitDeferMax = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 struct Fp4Ptrs {
@@ -102,7 +101,7 @@ float* grp_scales(uint8_t* grp_d);
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
                 basalt::kernels::KvHostPools& st, bool& ok);
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table);
-uint64_t gdn_set_bytes(size_t T, bool native_dense, bool gdn_lora);
+uint64_t gdn_set_bytes(size_t T, bool norm_rows, bool gdn_lora);
 // `gdn_lora`: the GDN LoRA route's staging (see `gdn_lora_staging` in layout.cpp): the products and
 // the norm's rows FP32 instead of their BF16 images, plus the FP16 rows its out projection quantizes.
 uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes);

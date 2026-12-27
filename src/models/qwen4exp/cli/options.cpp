@@ -136,8 +136,8 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         // the loop runs in the verify windows and the batched prompt path of the stage that holds its whole core (a layer
         // split's cut inside the core is refused where the cut is made, LayerSplit::split_place)
         const char* why = nullptr;
-        if (!o.cvec_files.empty())
-            why = "--loop-adapter and --control-vector cannot be combined";
+        if (!o.adapters.empty())
+            why = "--loop-adapter and --adapter cannot be combined";
         else if (basalt::core::diagnostics().profile)
             why = "--loop-adapter does not run with --profile";
         else if ((!o.serve && (o.spec < 2 || !o.prefill_given)) || o.no_capture || o.graph_only || o.gpu_stages ||
@@ -177,7 +177,8 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
-    if (o.kv != "int8") return "--kv-disk requires --kv int8";
+    if (o.kv != "int8" && o.kv != "fp16")
+        return "--kv-disk requires --kv int8 or fp16";
     // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
     // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
     const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));

@@ -94,6 +94,7 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is the behaviour without the PLE.
     PleRun ple;
+    int adapter = -1;               ///< the adapter its solo windows run with (an index into the bank), -1: the base model
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because the token path
@@ -106,6 +107,9 @@ struct SessionState {
 /// where it runs in the range, and the carve keeps it in `SessionState::loop`.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
                        int64_t layer_hi = -1, const model::loop::Adapter* loop = nullptr);
+/// The same with the elastic KV on (`elastic_kv`) or off, whatever is set now.
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       bool elastic_kv, const model::loop::Adapter* loop = nullptr);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                       int64_t layer_lo = 0, int64_t layer_hi = -1, const model::loop::Adapter* loop = nullptr);
@@ -123,8 +127,9 @@ uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t l
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                          const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1,
                          const model::loop::Adapter* loop = nullptr);
-/// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
-void slot_state_remap(SessionState& s);
+/// A slot whose state was given back and backed again (zeroed): its streaming maps (mode 1) and PLE window as a new
+/// session's. Returns false with `err` on a CUDA synchronization error.
+bool slot_state_remap(SessionState& s, std::string& err);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the rope
@@ -148,6 +153,8 @@ uint64_t session_kv_mapped_bytes(const SessionState& s);
 uint64_t session_kv_unique_mapped_bytes(const SessionState& s, std::unordered_set<unsigned long long>& seen);
 uint64_t session_kv_shared_bytes(const SessionState& s);
 int64_t session_kv_shared_cells(const SessionState& s);
+/// False once any elastic KV arena in `s` has uncertain backing.
+bool session_kv_usable(const SessionState& s);
 bool session_kv_has_read_only(const SessionState& s);
 bool session_kv_needs_privatize(const SessionState& s, int64_t cells);
 /// Shares immutable complete physical prefix granules of `src` strictly below `prefix_cells` read-only into `dst`.

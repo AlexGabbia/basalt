@@ -44,7 +44,7 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
             // one-token path, so no kernel dots the gate itself
             basalt::kernels::shared_expert_multi((int) T, m.mixed, nw, (const uint16_t*) wgi->data,
                                                   (float*) m.sgate, (float*) m.sup, m.sg,
-                                                  reinterpret_cast<float*>(m.shared), N, SFF, m.cs, nullptr, &sl);
+                                                  reinterpret_cast<float*>(m.shared), N, SFF, m.cs, nullptr, false, true, &sl);
         } catch (const std::exception& e) {
             err = std::string("prefill shared expert: ") + e.what();
             return false;

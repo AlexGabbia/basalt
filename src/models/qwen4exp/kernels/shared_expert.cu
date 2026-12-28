@@ -143,7 +143,8 @@ void swiglu_down_step(const NativeSharedWeights& nw, const float* gate, float* u
 
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, void* g_ready, const LoopSharedLora* lora) {
+                         int64_t n_ff, void* stream, void* g_ready, bool xq_ready, bool apply_gate,
+                         const LoopSharedLora* lora) {
     if (n_tok > kSharedMultiRows) {   // a wider window by calls of kSharedMultiRows rows: every row's arithmetic is its own
         for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
             NativeSharedWeights c = nw;
@@ -151,11 +152,12 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
             // rows into it and reads them back before the next chunk touches it, so an absolute advance
             // walks past the reservation - prefill/layout.cpp reserves min(T, kSharedMultiRows) rows and
             // native_q8_1_bytes throws above 320 columns. The row offsets live in x, gate, up, g and out.
-            c.q8_1 = nw.q8_1;
+            // Rows the caller quantized ahead (xq_ready) are the exception: each chunk reads its own.
+            c.q8_1 = xq_ready ? static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36 : nw.q8_1;
             c.step_t0 += t0;
             shared_expert_multi(std::min(kSharedMultiRows, n_tok - t0), x + (size_t) t0 * n_embd, c, gate_inp_bf16,
                                 gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, g + t0, out + (size_t) t0 * n_embd, n_embd,
-                                n_ff, stream, g_ready, lora);
+                                n_ff, stream, g_ready, xq_ready, apply_gate, lora);
         }
         return;
     }
@@ -168,7 +170,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          (int) n_ff, stream);
         return;
     }
-    native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (!xq_ready) native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
     const void* x_q8_1 = nw.q8_1;
     if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
         const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
@@ -193,6 +195,11 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
         add(lora->down, gate, n_ff, out, n_embd);
+    }
+    if (!apply_gate && gate_inp_bf16 == nullptr) {
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) basalt::throw_runtime("shared_expert_multi: %s", cudaGetErrorString(e));
+        return;
     }
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     if (n_tok > 1) {   // one gemv for all rows (outputs identical), fused sigmoid+scale
